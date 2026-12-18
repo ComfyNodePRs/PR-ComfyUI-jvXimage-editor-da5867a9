@@ -1,0 +1,571 @@
+import inspect
+import json
+import os
+import re
+import urllib.parse
+import urllib.request
+
+import numpy as np
+import torch
+from PIL import Image, ImageOps
+
+try:
+    import comfy
+    import comfy.utils
+except Exception:
+    comfy = None
+
+try:
+    import folder_paths
+except Exception:
+    folder_paths = None
+
+try:
+    import nodes as comfy_nodes
+except Exception:
+    comfy_nodes = None
+
+try:
+    from server import PromptServer
+except Exception:
+    PromptServer = None
+
+try:
+    import rawpy
+    RAWPY_AVAILABLE = True
+except Exception:
+    rawpy = None
+    RAWPY_AVAILABLE = False
+
+MAX_CANVAS_DIM = 8192
+
+RAW_EXTENSIONS = {
+    ".dng", ".arw", ".cr2", ".cr3", ".nef", ".raf", ".orf", ".rw2",
+    ".pef", ".srw", ".raw", ".3fr", ".iiq", ".kdc", ".mrw", ".nrw",
+    ".sr2", ".x3f",
+}
+
+COLOR_NAME_MAP = {
+    "#ef4444": "red",
+    "#3b82f6": "blue",
+    "#22c55e": "green",
+    "#eab308": "yellow",
+    "#a855f7": "purple",
+    "#06b6d4": "cyan",
+    "#f97316": "orange",
+    "#ec4899": "pink",
+}
+
+_TRANSLATE_CACHE = {}
+
+_OFFLINE_JA_GLOSSARY = [
+    ("アコースティックギター", "acoustic guitar"),
+    ("アコギ", "acoustic guitar"),
+    ("エレキギター", "electric guitar"),
+    ("エレクトリックギター", "electric guitar"),
+    ("エレキベース", "electric bass"),
+    ("エレキ", "electric guitar"),
+    ("後ろ姿で椅子に座る女性", "a woman sitting on the chair seen from behind (back view)"),
+    ("後ろ姿で座る女性", "a woman sitting down seen from behind (back view)"),
+    ("椅子に座る女性", "a woman sitting on the chair"),
+    ("後ろ姿の女性", "a woman seen from behind (back view)"),
+    ("後ろ姿で座る", "sitting down seen from behind (back view)"),
+    ("椅子に座って", "sitting on the chair, "),
+    ("椅子に座る", "sitting on the chair"),
+    ("後ろ姿で", "seen from behind (back view), "),
+    ("後姿で", "seen from behind (back view), "),
+    ("後ろ姿", "seen from behind (back view)"),
+    ("後姿", "seen from behind (back view)"),
+    ("後ろ向き", "facing away from the camera (back view)"),
+    ("背面", "rear back view"),
+    ("座っている", "sitting down"),
+    ("座って", "sitting down, "),
+    ("座る", "sitting down"),
+    ("立っている", "standing"),
+    ("立つ", "standing"),
+    ("寝ている", "lying down"),
+    ("横になる", "lying down"),
+    ("女性", "woman"),
+    ("女の子", "girl"),
+    ("少女", "young girl"),
+    ("男性", "man"),
+    ("人物", "person"),
+    ("マーモット", "marmot"),
+    ("レッサーパンダ", "red panda"),
+    ("猫", "cat"),
+    ("犬", "dog"),
+    ("椅子", "chair"),
+    ("机の上", "on the desk"),
+    ("机", "desk"),
+    ("ベッドの上", "on the bed"),
+    ("ベッド", "bed"),
+]
+
+
+def _offline_ja_fallback(text: str) -> str:
+    out = str(text or "")
+    for ja, en in _OFFLINE_JA_GLOSSARY:
+        if ja in out:
+            out = out.replace(ja, f" {en} ")
+    out = re.sub(r"[、。]+", ", ", out)
+    out = re.sub(r"\s+", " ", out).strip(" ,")
+    return out if out else str(text or "")
+
+def is_raw_filename(filename: str) -> bool:
+    ext = os.path.splitext(str(filename or ""))[1].lower()
+    return ext in RAW_EXTENSIONS
+
+
+def get_input_storage_dir() -> str:
+    if folder_paths is not None and hasattr(folder_paths, "get_input_directory"):
+        base = folder_paths.get_input_directory()
+    else:
+        base = os.path.abspath("input")
+    d = os.path.join(base, "jvx_image_editor")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def get_temp_storage_dir() -> str:
+    if folder_paths is not None and hasattr(folder_paths, "get_temp_directory"):
+        base = folder_paths.get_temp_directory()
+    else:
+        base = os.path.abspath("temp")
+    d = os.path.join(base, "jvx_image_editor")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def resolve_stored_path(rel_path: str):
+    """Safely resolve a stored relative path under input/jvx_image_editor or temp/jvx_image_editor."""
+    if not rel_path or not isinstance(rel_path, str):
+        return None
+    norm = rel_path.replace("\\", "/").strip().lstrip("/")
+    if not norm or ".." in norm.split("/"):
+        return None
+
+    in_dir = os.path.abspath(get_input_storage_dir())
+    tmp_dir = os.path.abspath(get_temp_storage_dir())
+
+    candidates = []
+    if norm.startswith("temp/"):
+        sub = norm[5:]
+        candidates.append((tmp_dir, os.path.abspath(os.path.join(tmp_dir, sub))))
+    elif norm.startswith("input/"):
+        sub = norm[6:]
+        candidates.append((in_dir, os.path.abspath(os.path.join(in_dir, sub))))
+    else:
+        candidates.append((in_dir, os.path.abspath(os.path.join(in_dir, norm))))
+        candidates.append((tmp_dir, os.path.abspath(os.path.join(tmp_dir, norm))))
+
+    for root_dir, full_p in candidates:
+        try:
+            if os.path.commonpath([root_dir, full_p]) == root_dir and os.path.isfile(full_p):
+                return full_p
+        except ValueError:
+            continue
+    return None
+
+
+def load_pil_rgba(full_path: str, raw_exposure: float = 0.0) -> Image.Image:
+    """Load standard image or Camera RAW (.dng, .arw, .cr2, .cr3, .nef, .raf, ...) as PIL RGBA."""
+    if is_raw_filename(full_path):
+        if not RAWPY_AVAILABLE or rawpy is None:
+            raise RuntimeError(
+                f"Cannot open Camera RAW file '{os.path.basename(full_path)}': 'rawpy' is not installed. "
+                "Install it with: pip install rawpy"
+            )
+        ev = max(-3.0, min(3.0, float(raw_exposure or 0.0)))
+        exp_shift = float(2.0 ** ev)
+        with rawpy.imread(full_path) as raw:
+            rgb = raw.postprocess(
+                use_camera_wb=True,
+                no_auto_bright=True,
+                output_bps=8,
+                exp_shift=exp_shift,
+                exp_preserve_highlights=0.5,
+            )
+        return Image.fromarray(rgb, mode="RGB").convert("RGBA")
+
+    img = Image.open(full_path)
+    try:
+        img = ImageOps.exif_transpose(img)
+    except Exception:
+        pass
+    return img.convert("RGBA")
+
+
+def pil_to_tensor(pil_img: Image.Image) -> torch.Tensor:
+    rgb = pil_img.convert("RGB")
+    arr = np.asarray(rgb, dtype=np.float32) / 255.0
+    return torch.from_numpy(np.ascontiguousarray(arr)).unsqueeze(0)
+
+
+def tensor_to_pil_rgba(t: torch.Tensor) -> Image.Image:
+    x = t.detach().cpu().float()
+    if x.ndim == 4:
+        x = x[0]
+    arr = (x.clamp(0.0, 1.0).numpy() * 255.0).round().astype(np.uint8)
+    if arr.ndim == 2:
+        return Image.fromarray(arr, mode="L").convert("RGBA")
+    if arr.shape[2] == 4:
+        return Image.fromarray(arr, mode="RGBA")
+    return Image.fromarray(arr[:, :, :3], mode="RGB").convert("RGBA")
+
+
+def normalize_multiple(val, default: int = 8) -> int:
+    try:
+        m = int(round(float(val)))
+        return max(1, min(256, m)) if m >= 1 else int(default)
+    except Exception:
+        return max(1, min(256, int(default or 8)))
+
+
+def snap_dim(val, multiple: int = 8, min_dim: int = 64, max_dim: int = MAX_CANVAS_DIM) -> int:
+    mult = normalize_multiple(multiple, default=8)
+    lo = max(mult, ((int(min_dim) + mult - 1) // mult) * mult)
+    hi = max(lo, (int(max_dim) // mult) * mult)
+    try:
+        n = int(round(float(val)))
+    except Exception:
+        n = 1024
+    n = max(lo, min(hi, n))
+    return max(lo, min(hi, int(round(n / float(mult))) * mult))
+
+
+def strip_quotes(s: str) -> str:
+    txt = str(s or "").strip()
+    while len(txt) >= 2 and (
+        (txt[0] == '"' and txt[-1] == '"')
+        or (txt[0] == "'" and txt[-1] == "'")
+        or (txt[0] == "「" and txt[-1] == "」")
+        or (txt[0] == "『" and txt[-1] == "』")
+    ):
+        txt = txt[1:-1].strip()
+    return txt
+
+
+def contains_non_ascii(s: str) -> bool:
+    return any(ord(c) > 127 for c in str(s or ""))
+
+
+_QUOTED_LITERAL_RE = re.compile(
+    r"「([^「」\r\n]+)」"
+    r"|『([^『』\r\n]+)』"
+    r'|\"([^\"\r\n]+)\"'
+    r"|“([^“”\r\n]+)”"
+    r"|”([^“”\r\n]+)”"
+    r"|＂([^＂\r\n]+)＂"
+)
+
+
+def translate_to_english(text: str) -> str:
+    """Translate non-English text to English while preserving:
+    - Reference tags: <imageN>, <Picture N>, <Subject N>
+    - Quoted literal text: 「...」, 『...』, "...", “...”, ”...”, ＂...＂
+      (kept verbatim in original language inside ASCII quotes for text/signage rendering)."""
+    src = str(text or "").strip()
+    if not src or not contains_non_ascii(src):
+        return src
+    cached = _TRANSLATE_CACHE.get(src)
+    if cached is not None:
+        return cached
+
+    # 1) Protect reference tags from being mangled by machine translation
+    placeholders = {}
+
+    def _protect_tag(m):
+        key = f"__JVXTAG{len(placeholders)}__"
+        placeholders[key] = m.group(0)
+        return key
+
+    masked = re.sub(r"<(?:image\s*\d+|Picture\s*\d+|Subject\s*\d+)>", _protect_tag, src, flags=re.IGNORECASE)
+
+    # 2) Protect quoted literal phrases (「...」, 『...』, "...", “...”, ”...”, ＂...＂)
+    lit_placeholders = {}
+
+    def _protect_lit(m):
+        inner = next((g for g in m.groups() if g is not None), "")
+        if not inner:
+            return m.group(0)
+        key = f"JVXLIT{len(lit_placeholders)}END"
+        lit_placeholders[key] = inner
+        return f'"{key}"'
+
+    masked = _QUOTED_LITERAL_RE.sub(_protect_lit, masked)
+
+    def _restore_all(s_in: str) -> str:
+        out_s = s_in
+        for key, orig_lit in lit_placeholders.items():
+            # Clean any extra spaces MT may add inside quotes around the token
+            out_s = re.sub(
+                rf'(["“”])\s*{re.escape(key)}\s*(["“”])',
+                lambda _m, v=orig_lit: f'"{v}"',
+                out_s,
+                flags=re.IGNORECASE,
+            )
+            out_s = re.sub(re.escape(key), lambda _m, v=orig_lit: v, out_s, flags=re.IGNORECASE)
+        for key, orig_tag in placeholders.items():
+            out_s = re.sub(re.escape(key), lambda _m, v=orig_tag: v, out_s, flags=re.IGNORECASE)
+        return out_s
+
+    # If everything non-ASCII was inside protected quotes, no MT call is needed
+    if not contains_non_ascii(masked):
+        res = _restore_all(masked)
+        if len(_TRANSLATE_CACHE) >= 256:
+            _TRANSLATE_CACHE.clear()
+        _TRANSLATE_CACHE[src] = res
+        return res
+
+    translated = ""
+    try:
+        qs = urllib.parse.urlencode({
+            "client": "gtx",
+            "sl": "auto",
+            "tl": "en",
+            "dt": "t",
+            "q": masked,
+        })
+        url = f"https://translate.googleapis.com/translate_a/single?{qs}"
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=6.0) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if isinstance(data, list) and len(data) > 0 and isinstance(data[0], list):
+            parts = [str(seg[0]) for seg in data[0] if isinstance(seg, list) and len(seg) > 0 and seg[0]]
+            translated = "".join(parts).strip()
+    except Exception as e:
+        fb = _restore_all(_offline_ja_fallback(masked))
+        print(f"[ComfyUI-jvXimage-editor] Online translation unavailable ({e}); used local fallback.")
+        return fb
+
+    if not translated:
+        return src
+
+    translated = _restore_all(translated)
+
+    if len(_TRANSLATE_CACHE) >= 256:
+        _TRANSLATE_CACHE.clear()
+    _TRANSLATE_CACHE[src] = translated
+    return translated
+
+
+def emit_editor_status(unique_id, text: str, stage_idx: int = 0, stage_total: int = 1, phase: str = "running"):
+    if PromptServer is None or getattr(PromptServer, "instance", None) is None:
+        return
+    if unique_id is None:
+        return
+    try:
+        PromptServer.instance.send_sync(
+            "jvx_image_editor_status",
+            {
+                "node": str(unique_id),
+                "text": str(text or ""),
+                "stage_idx": int(stage_idx),
+                "stage_total": max(1, int(stage_total)),
+                "phase": str(phase or "running"),
+            },
+        )
+    except Exception:
+        pass
+
+
+def has_comfy_node(node_name: str) -> bool:
+    if comfy_nodes is None:
+        return False
+    mappings = getattr(comfy_nodes, "NODE_CLASS_MAPPINGS", None)
+    return isinstance(mappings, dict) and node_name in mappings
+
+
+def invoke_comfy_node(node_name: str, **kwargs):
+    """Invoke a registered ComfyUI node (supports both V1 FUNCTION nodes and V3 ComfyNode.execute)."""
+    if comfy_nodes is None:
+        raise RuntimeError(f"ComfyUI 'nodes' module unavailable; cannot invoke {node_name}.")
+    mappings = getattr(comfy_nodes, "NODE_CLASS_MAPPINGS", {})
+    cls = mappings.get(node_name)
+    if cls is None:
+        raise RuntimeError(f"ComfyUI node '{node_name}' is not installed/registered.")
+
+    # Resolve callable (V1 FUNCTION or V3 execute)
+    fn_name = getattr(cls, "FUNCTION", None) or "execute"
+    if hasattr(cls, fn_name):
+        raw_attr = getattr(cls, fn_name)
+        is_cls_or_static = isinstance(
+            inspect.getattr_static(cls, fn_name, None),
+            (classmethod, staticmethod),
+        )
+        fn = raw_attr if is_cls_or_static else getattr(cls(), fn_name)
+    else:
+        inst = cls()
+        fn = getattr(inst, "execute")
+
+    # Filter kwargs against real target signature (for ComfyUI V3 EXECUTE_NORMALIZED, inspect cls.execute)
+    try:
+        sig_target = getattr(cls, "execute", fn) if fn_name == "EXECUTE_NORMALIZED" else fn
+        sig = inspect.signature(sig_target)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        call_kw = dict(kwargs) if has_var_kw else {k: v for k, v in kwargs.items() if k in sig.parameters}
+    except Exception:
+        call_kw = dict(kwargs)
+
+    out = fn(**call_kw)
+    # Unwrap ComfyUI V3 NodeOutput / dict {"result": (...)}
+    if isinstance(out, dict) and "result" in out:
+        out = out["result"]
+    elif hasattr(out, "args") and not isinstance(out, (tuple, list)):
+        out = out.args
+    if not isinstance(out, (tuple, list)):
+        out = (out,)
+    return tuple(out)
+
+
+def zero_out_conditioning(conditioning):
+    if has_comfy_node("ConditioningZeroOut"):
+        try:
+            return invoke_comfy_node("ConditioningZeroOut", conditioning=conditioning)[0]
+        except Exception:
+            pass
+    out = []
+    for cond_t, meta in (conditioning or []):
+        new_meta = dict(meta) if isinstance(meta, dict) else {}
+        if "pooled_output" in new_meta and isinstance(new_meta["pooled_output"], torch.Tensor):
+            new_meta["pooled_output"] = torch.zeros_like(new_meta["pooled_output"])
+        new_t = torch.zeros_like(cond_t) if isinstance(cond_t, torch.Tensor) else cond_t
+        out.append([new_t, new_meta])
+    return out
+
+
+
+def get_vae_downscale_factor(vae, enc_resolution: int = None) -> int:
+    if vae is not None:
+        for attr in ("downscale_ratio", "spacial_compression_encode", "spatial_compression_ratio"):
+            val = getattr(vae, attr, None)
+            if callable(val):
+                try:
+                    val = val()
+                except Exception:
+                    val = None
+            if isinstance(val, (int, float)) and val >= 4:
+                return int(round(val))
+            if isinstance(val, (tuple, list)) and len(val) >= 1 and isinstance(val[0], (int, float)) and val[0] >= 4:
+                return int(round(val[0]))
+    return 8
+
+
+def get_vae_latent_channels(vae, default: int = 16) -> int:
+    if vae is not None:
+        for attr in ("latent_channels", "z_channels"):
+            val = getattr(vae, attr, None)
+            if isinstance(val, int) and val > 0:
+                return val
+        first_stage = getattr(vae, "first_stage_model", None)
+        if first_stage is not None:
+            for attr in ("latent_channels", "z_channels", "embed_dim"):
+                val = getattr(first_stage, attr, None)
+                if isinstance(val, int) and val > 0:
+                    return val
+    return int(default)
+
+
+MAGIC_PROMPT_LORA_AUTO_CHOICE = "auto (detect magic prompt LoRA)"
+MAGIC_PROMPT_LORA_NONE_CHOICE = "none (off)"
+
+_MAGIC_PROMPT_LORA_CACHE = {}
+
+
+def get_magic_prompt_lora_choices() -> list:
+    choices = [
+        MAGIC_PROMPT_LORA_AUTO_CHOICE,
+        MAGIC_PROMPT_LORA_NONE_CHOICE,
+    ]
+    if folder_paths is not None and hasattr(folder_paths, "get_filename_list"):
+        try:
+            choices.extend(list(folder_paths.get_filename_list("loras")))
+        except Exception:
+            pass
+    return choices
+
+
+def _auto_find_magic_prompt_lora_name(backend_id: str) -> str:
+    if folder_paths is None or not hasattr(folder_paths, "get_filename_list"):
+        return ""
+    try:
+        all_loras = list(folder_paths.get_filename_list("loras"))
+    except Exception:
+        return ""
+    bk = str(backend_id or "").strip().lower()
+    candidates = []
+    for name in all_loras:
+        low = str(name).replace("\\", "/").lower()
+        if "magic" not in low:
+            continue
+        if bk == "ideogram_46":
+            if "ideogram" in low and ("4.6" in low or "4_6" in low or "46" in low):
+                score = (3, 1 if "prompt" in low else 0, -len(low))
+                candidates.append((score, name))
+            elif "ideogram" in low:
+                score = (2, 1 if "prompt" in low else 0, -len(low))
+                candidates.append((score, name))
+    if not candidates:
+        return ""
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
+def resolve_magic_prompt_lora_clip(clip, lora_choice: str, strength_clip: float, backend_id: str):
+    """Return (patched_clip_or_None, active: bool, label: str) for CLIP-only MagicPrompt LoRA.
+    Never mutates the original `clip` (ComfyUI loads LoRA onto a cloned CLIP patcher)."""
+    choice = str(lora_choice or MAGIC_PROMPT_LORA_AUTO_CHOICE).strip()
+    strength = float(strength_clip if strength_clip is not None else 1.0)
+
+    if choice == MAGIC_PROMPT_LORA_NONE_CHOICE or abs(strength) < 1e-4 or clip is None:
+        return None, False, "OFF"
+
+    target_lora = (
+        _auto_find_magic_prompt_lora_name(backend_id)
+        if choice in ("", MAGIC_PROMPT_LORA_AUTO_CHOICE)
+        else choice
+    )
+    if not target_lora:
+        print(
+            f"[ComfyUI-jvXimage-editor] No matching MagicPrompt LoRA found in models/loras for '{backend_id}'; "
+            "running without MagicPrompt expansion."
+        )
+        return None, False, "OFF (not found)"
+
+    if folder_paths is None:
+        return None, False, "OFF (unavailable)"
+
+    try:
+        import comfy.sd as comfy_sd
+        import comfy.utils as comfy_utils
+    except Exception:
+        comfy_sd = getattr(comfy, "sd", None) if comfy is not None else None
+        comfy_utils = getattr(comfy, "utils", None) if comfy is not None else None
+
+    if comfy_sd is None or comfy_utils is None:
+        return None, False, "OFF (comfy.sd unavailable)"
+
+    lora_path = folder_paths.get_full_path("loras", target_lora)
+    if not lora_path or not os.path.isfile(lora_path):
+        print(f"[ComfyUI-jvXimage-editor] MagicPrompt LoRA file not found ({target_lora}); skipping.")
+        return None, False, "OFF (missing)"
+
+    try:
+        try:
+            mtime = os.path.getmtime(lora_path)
+        except Exception:
+            mtime = 0.0
+        cache_key = (os.path.abspath(lora_path), mtime)
+        lora_sd = _MAGIC_PROMPT_LORA_CACHE.get(cache_key)
+        if lora_sd is None:
+            lora_sd = comfy_utils.load_torch_file(lora_path, safe_load=True)
+            if len(_MAGIC_PROMPT_LORA_CACHE) >= 4:
+                _MAGIC_PROMPT_LORA_CACHE.clear()
+            _MAGIC_PROMPT_LORA_CACHE[cache_key] = lora_sd
+        _, patched_clip = comfy_sd.load_lora_for_models(None, clip, lora_sd, 0.0, strength)
+        short_lbl = f"{os.path.basename(target_lora)} ({strength:.2f})"
+        print(f"[ComfyUI-jvXimage-editor] Loaded MagicPrompt LoRA (CLIP-only) for {backend_id}: {short_lbl}")
+        return patched_clip, True, short_lbl
+    except Exception as e:
+        print(f"[ComfyUI-jvXimage-editor] Failed to apply MagicPrompt LoRA '{target_lora}' ({e}); skipping.")
+        return None, False, "OFF (load error)"
