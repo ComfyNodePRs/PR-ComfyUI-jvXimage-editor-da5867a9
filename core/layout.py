@@ -45,6 +45,19 @@ _FRONT_VIEW_RE = re.compile(
     flags=re.IGNORECASE,
 )
 
+_AIRBORNE_RE = re.compile(
+    r"(?:浮いて|浮かんで|浮かぶ|浮遊|空中|宙に|空を飛|飛んで|飛行|ホバリング|"
+    r"\bfloating\b|\bflying\b|\bhovering\b|\blevitating\b|\bairborne\b|"
+    r"\bin\s+(?:the\s+)?(?:mid[\s-]*)?air\b|\bin\s+the\s+sky\b|\bsuspended\s+in\b)",
+    flags=re.IGNORECASE,
+)
+
+
+def is_airborne_prompt(raw_text: str, en_text: str = "") -> bool:
+    combined = f"{raw_text or ''} {en_text or ''}".strip()
+    return bool(combined and _AIRBORNE_RE.search(combined))
+
+
 _TRYON_PROMPT_RE = re.compile(
     r"(?:着せる|着せて|着せ替え|着替える|着替えて|着る|着て|着用|試着|衣装|服装|洋服|服を|水着|ビキニ|ドレス|ワンピース|"
     r"シャツ|Tシャツ|ジャケット|コート|セーター|ニット|パーカー|制服|セーラー服|ブレザー|スカート|ズボン|パンツ|ジーンズ|"
@@ -451,12 +464,39 @@ def _analyze_pose_and_view(raw_text: str, en_text: str) -> dict:
             flags=re.IGNORECASE,
         )
     )
+    is_running = bool(
+        re.search(
+            r"(?:走る|走って|走り|駆け|全力疾走|ダッシュ|逃げ|逃走|"
+            r"\brunning\b|\brun\b|\bruns\b|\bsprinting\b|\bsprint\b|"
+            r"\bjogging\b|\bfleeing\b|\bflee\b|\bdashing\b|\brushing\b|"
+            r"\bchasing\b|\bescaping\b)",
+            combined,
+            flags=re.IGNORECASE,
+        )
+    )
+    is_dynamic = is_running or bool(
+        re.search(
+            r"(?:歩く|歩いて|ジャンプ|跳ぶ|跳んで|踊る|踊って|蹴る|殴る|手を振|ポーズ|振り返|"
+            r"叫ぶ|叫んで|慌て|必死|パニック|泣く|笑う|驚く|"
+            r"\bwalking\b|\bjumping\b|\bleaping\b|\bdancing\b|\bkicking\b|"
+            r"\bpunching\b|\bwaving\b|\bpointing\b|\breaching\b|\bclimbing\b|"
+            r"\bfighting\b|\bfalling\b|\btripping\b|\bscreaming\b|\bpanicking\b|"
+            r"\bfrantic\b|\bterrified\b|\baction\s+pose\b|\bdynamic\s+pose\b)",
+            combined,
+            flags=re.IGNORECASE,
+        )
+    )
     has_pose = bool(str(raw_text or "").strip())
 
-    # IMPORTANT: Keep appearance_attrs subject-neutral (works for people, animals, toys, vehicles, objects)
-    # and when rear view is requested, NEVER include words like "face", "eyes", or "front-facing" in positive text.
+    # IMPORTANT:
+    # - Keep appearance_attrs subject-neutral (works for people, animals, toys, vehicles, objects).
+    # - When rear view is requested, NEVER include words like "face", "eyes", or "front-facing".
+    # - When a dynamic/sitting/lying pose is requested, OMIT "shape" so ReferenceLatent models
+    #   (like FLUX 3 Image Klein) do NOT lock onto the static upright silhouette of the reference!
     if is_rear:
         appearance_attrs = "rear silhouette, back-of-subject design, markings/hair, rear outfit/details, and proportions"
+    elif is_dynamic or is_sitting or is_lying:
+        appearance_attrs = "identity, face/hair/outfit or surface design, colors, markings/details, and proportions"
     else:
         appearance_attrs = "identity, shape, design, surface textures, markings/details, and proportions"
 
@@ -467,9 +507,10 @@ def _analyze_pose_and_view(raw_text: str, en_text: str) -> dict:
             "(not looking back over the shoulder), showing only the rear side and back."
         )
     elif is_front:
+        sym_w = "" if is_dynamic else "symmetrical "
         lock_parts.append(
-            "STRICT HEAD-ON FRONT VIEWPOINT: rotated in 3D to face directly straight toward the camera "
-            "(symmetrical front-facing view centered on the viewer, overriding any angled or side profile orientation in the reference)."
+            f"STRICT HEAD-ON FRONT VIEWPOINT: rotated in 3D to face directly straight toward the camera "
+            f"({sym_w}front-facing view centered on the viewer, overriding any angled or side profile orientation in the reference)."
         )
     if is_sitting:
         lock_parts.append(
@@ -479,6 +520,17 @@ def _analyze_pose_and_view(raw_text: str, en_text: str) -> dict:
         lock_parts.append(
             "STRICT POSE LOCK: naturally positioned in the exact requested lying/kneeling/crouching posture."
         )
+    elif is_running:
+        lock_parts.append(
+            "DYNAMIC RUNNING POSE: completely override any static standing pose or neutral expression in the reference — "
+            "render an energetic mid-stride running posture leaning forward, one knee driven forward, back foot pushing off the ground, "
+            "elbows bent with arms pumping in opposite motion, hair and clothing fluttering with speed, and a vivid expression."
+        )
+    elif is_dynamic:
+        lock_parts.append(
+            "DYNAMIC ACTION POSE: completely override any static standing pose or neutral expression in the reference — "
+            "render natural asymmetric limb movement, active body posture, flowing hair/clothing, and expressive face matching the action."
+        )
 
     return {
         "has_pose": has_pose,
@@ -486,6 +538,8 @@ def _analyze_pose_and_view(raw_text: str, en_text: str) -> dict:
         "is_front": is_front,
         "is_sitting": is_sitting,
         "is_lying": is_lying,
+        "is_running": is_running,
+        "is_dynamic": is_dynamic,
         "appearance_attrs": appearance_attrs,
         "lock_clause": " ".join(lock_parts),
     }
@@ -2287,22 +2341,24 @@ def stitch_cluster_crop_onto_canvas(
     # Subject-aware interior background protection for Add/Edit BBoxes:
     # Prevents empty wall/window/poster corners inside a large BBox from pasting subtle crop tint shifts
     # as visible rectangular boxes, while keeping 100% of placed subjects, protrusions, hair/fur, and cast shadows.
-    if (not is_remove_only) and (not is_replace_any) and min_box_side >= 80:
+    if (not is_remove_only) and (not is_replace_any) and min_box_side >= 48:
         core_area_px = int((core > 0.5).sum())
-        if core_area_px >= 256:
+        if core_area_px >= 196:
             orig_lum_in = orig_crop[:, :, 0] * 0.2126 + orig_crop[:, :, 1] * 0.7152 + orig_crop[:, :, 2] * 0.0722
             gen_lum_in = gen_crop[:, :, 0] * 0.2126 + gen_crop[:, :, 1] * 0.7152 + gen_crop[:, :, 2] * 0.0722
-            in_subj_thr = min(20.0, max(10.0, ring_noise * 1.65 + 4.0))
-            in_shadow = ((orig_lum_in - gen_lum_in) > max(12.0, ring_noise * 1.55 + 4.5))
+            in_subj_thr = min(22.0, max(11.0, ring_noise * 1.75 + 4.5))
+            in_shadow = ((orig_lum_in - gen_lum_in) > max(13.0, ring_noise * 1.65 + 5.0))
             in_fg_raw = (
-                ((si_blur > in_subj_thr) | (grad_diff_s4 > 12.5) | in_shadow)
+                ((si_blur > in_subj_thr) | (grad_diff_s4 > 16.0) | in_shadow)
                 & ((core > 0.5) | (prot_conn > 0.5))
             ).astype(np.uint8) * 255
+            k_in_op = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
             k_in_cl = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
-            in_fg_closed = _fill_binary_holes_u8(cv2.morphologyEx(in_fg_raw, cv2.MORPH_CLOSE, k_in_cl))
+            in_fg_clean = cv2.morphologyEx(in_fg_raw, cv2.MORPH_OPEN, k_in_op)
+            in_fg_closed = _fill_binary_holes_u8(cv2.morphologyEx(in_fg_clean, cv2.MORPH_CLOSE, k_in_cl))
             fg_cov = float((in_fg_closed[core > 0.5] > 0).sum()) / float(max(1, core_area_px))
-            if 0.12 <= fg_cov <= 0.88:
-                pad_fg = max(12, min(26, int(round(min_box_side * 0.065))))
+            if 0.08 <= fg_cov <= 0.90:
+                pad_fg = max(8, min(26, int(round(min_box_side * 0.065))))
                 k_fg_dil = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (pad_fg * 2 + 1, pad_fg * 2 + 1))
                 in_fg_dil = cv2.dilate(in_fg_closed, k_fg_dil, iterations=1)
                 in_fg_dil = _fill_binary_holes_u8(in_fg_dil)
@@ -2503,8 +2559,8 @@ def build_edit_cluster_prompt(
         #     and clearly state that the rest of `image 1` stays unchanged.
         if str(backend_id or "").strip().lower() == "ideogram_46":
             box_rm = " Remove the colored bounding box outline and number label." if draw_boxes else ""
-            sc_c = str(scene_context or "").strip().rstrip(".")
-            atmo_note = f" Match the {sc_c} lighting and atmosphere." if sc_c else ""
+            atmo_note = ""
+            is_air_ideo = is_airborne_prompt(raw_p, tr_p)
 
             if act == "remove":
                 rem_t = _maybe_tr(extract_remove_target(raw_p)) if raw_p else ""
@@ -2570,22 +2626,43 @@ def build_edit_cluster_prompt(
                             f"Keep the existing background and everything else in {primary_tag} unchanged.{box_rm}"
                         )
                     elif tr_p and pv["is_front"]:
+                        air_note = (
+                            "suspended freely in mid-air with no added ground, road, or surface beneath it"
+                            if is_air_ideo
+                            else "so the entire subject and its grounded shadow stay completely inside the frame"
+                        )
                         clauses.append(
                             f"Add one single subject from {ref_tag} prominently in the center of {primary_tag}, "
                             f"{tr_p.rstrip('. ')}, {front_pose_phrase}, "
-                            f"sized to fill about three-quarters of the height of {primary_tag} with clear margin above and below "
-                            f"so the entire subject and its grounded shadow stay completely inside the frame. "
+                            f"sized to fill about three-quarters of the height of {primary_tag} with clear margin above and below, "
+                            f"{air_note}. "
                             f"Remove the plain background from {ref_tag} and relight it to match the exact light direction, "
-                            f"shading, cast shadows, atmospheric depth, and color tone of {primary_tag} so it blends seamlessly into the photo.{atmo_note} "
+                            f"shading, atmospheric depth, and color tone of {primary_tag} so it blends seamlessly into the photo.{atmo_note} "
                             f"Keep the existing background and everything else in {primary_tag} unchanged.{box_rm}"
                         )
                     elif tr_p:
+                        air_note = (
+                            "suspended freely in mid-air with no added ground, road, or surface beneath it"
+                            if is_air_ideo
+                            else "so the entire subject and its grounded shadow stay completely inside the frame"
+                        )
+                        if pv["is_running"]:
+                            dyn_ideo = (
+                                f" Completely change the static standing pose and neutral expression from {ref_tag} into an active mid-stride running pose "
+                                f"(body leaning forward, one knee driven forward, back foot lifting off the ground, elbows bent and arms pumping, hair and outfit fluttering with motion)."
+                            )
+                        elif pv["is_dynamic"]:
+                            dyn_ideo = (
+                                f" Completely change the static standing pose and neutral expression from {ref_tag} into an active, expressive dynamic pose matching the description."
+                            )
+                        else:
+                            dyn_ideo = ""
                         clauses.append(
                             f"Add one single subject from {ref_tag} prominently in the center of {primary_tag}, {tr_p}, "
-                            f"sized to fill about three-quarters of the height of {primary_tag} with clear margin above and below "
-                            f"so the entire subject and its grounded shadow stay completely inside the frame. "
+                            f"sized to fill about three-quarters of the height of {primary_tag} with clear margin above and below, "
+                            f"{air_note}.{dyn_ideo} "
                             f"Remove the plain background from {ref_tag} and relight it to match the exact light direction, "
-                            f"shading, cast shadows, atmospheric depth, and color tone of {primary_tag} so it blends seamlessly into the photo.{atmo_note} "
+                            f"shading, atmospheric depth, and color tone of {primary_tag} so it blends seamlessly into the photo.{atmo_note} "
                             f"Keep the existing background and everything else in {primary_tag} unchanged.{box_rm}"
                         )
                     else:
@@ -2674,20 +2751,24 @@ def build_edit_cluster_prompt(
             attrs = pv["appearance_attrs"]
             locks = f" {pv['lock_clause']}" if pv["lock_clause"] else ""
 
-            env_bits = []
-            sc_clean = str(scene_context or "").strip().rstrip(".")
-            if sc_clean:
-                env_bits.append(sc_clean)
+            is_airborne = is_airborne_prompt(raw_p, tr_p)
             amb_clean = str(ambient_lighting or "").strip().rstrip(".")
-            if amb_clean:
-                env_bits.append(amb_clean)
-            env_desc = f" ({'; '.join(env_bits)})" if env_bits else ""
-            relight_clause = (
-                f"RELIGHTING & GROUNDING: completely discard any flat studio lighting or white backdrop from {ref_tag}; "
-                f"physically relight ONLY the placed subject to match the exact existing light direction, highlights, shaded side, "
-                f"color temperature, and contrast of {primary_tag}{env_desc}, casting realistic grounded contact shadows onto the surface beneath it. "
-                f"Keep the existing background wall, window, floor, and surrounding color tone of {primary_tag} strictly unchanged."
-            )
+            env_desc = f" ({amb_clean})" if amb_clean else ""
+            if is_airborne:
+                relight_clause = (
+                    f"RELIGHTING: completely discard any flat studio lighting or white backdrop from {ref_tag}; "
+                    f"physically relight ONLY the floating subject to match the exact existing light direction, highlights, shaded side, "
+                    f"color temperature, and contrast of {primary_tag}{env_desc}. "
+                    f"Keep the subject suspended freely in mid-air with NO fabricated ground, road, platform, or contact surface beneath it, "
+                    f"keeping the existing background buildings, sky, street, and surrounding color tone of {primary_tag} strictly unchanged."
+                )
+            else:
+                relight_clause = (
+                    f"RELIGHTING & GROUNDING: completely discard any flat studio lighting or white backdrop from {ref_tag}; "
+                    f"physically relight ONLY the placed subject to match the exact existing light direction, highlights, shaded side, "
+                    f"color temperature, and contrast of {primary_tag}{env_desc}, casting realistic grounded contact shadows onto the surface beneath it. "
+                    f"Keep the existing background wall, window, floor, and surrounding color tone of {primary_tag} strictly unchanged."
+                )
 
             if act == "replace":
                 if is_tryon_bbox(bb, translate_to_en=translate_to_en):
@@ -2727,17 +2808,42 @@ def build_edit_cluster_prompt(
                             f"{relight_clause} Keep the surrounding scene identical to {primary_tag}."
                         )
                     elif is_natural_lang_backend:
-                        front_rot_f3 = (
-                            f", rotated in 3D to face directly straight toward the camera in a symmetrical head-on front view "
-                            f"(overriding any angled orientation in {ref_tag})"
-                            if pv["is_front"]
-                            else ""
-                        )
+                        if pv["is_front"]:
+                            sym_f3 = "" if pv["is_dynamic"] else "symmetrical "
+                            front_rot_f3 = (
+                                f", rotated in 3D to face directly straight toward the camera in a {sym_f3}head-on front view "
+                                f"(overriding any angled orientation in {ref_tag})"
+                            )
+                        else:
+                            front_rot_f3 = ""
+
+                        if pv["is_running"]:
+                            pose_override_f3 = (
+                                f"COMPLETELY OVERRIDE the static upright standing pose and neutral expression from {ref_tag}: "
+                                f"re-pose the body into a dramatic, natural mid-stride running posture leaning forward with one knee raised forward, "
+                                f"the back foot pushing off the ground, elbows bent and arms pumping vigorously, clothing and hair fluttering with speed, "
+                                f"and an intense expressive face (do NOT stand straight or stiffly upright like {ref_tag}). "
+                            )
+                        elif pv["is_dynamic"]:
+                            pose_override_f3 = (
+                                f"COMPLETELY OVERRIDE the static standing pose and neutral expression from {ref_tag}: "
+                                f"re-pose the limbs, torso, hair/clothing, and facial expression dynamically to clearly show the action "
+                                f"(do NOT copy the stiff neutral standing pose from {ref_tag}). "
+                            )
+                        elif pv["is_sitting"]:
+                            pose_override_f3 = (
+                                f"COMPLETELY OVERRIDE the standing pose from {ref_tag}: "
+                                f"re-pose the subject naturally seated with bent knees and realistic 3D contact. "
+                            )
+                        else:
+                            pose_override_f3 = ""
+
                         clauses.append(
                             f"Place one single full subject from {ref_tag} {h_pos_phrase} in {primary_tag} "
                             f"(spanning roughly {w_pct}% wide x {h_pct}% tall, y:{ry1_p}%-{ry2_p}%): {tr_p.rstrip('. ')}{front_rot_f3}. "
-                            f"Remove any plain studio background from {ref_tag}, keep the exact {attrs} from {ref_tag} "
-                            f"(never turning a non-human object/animal into a human), and render the complete subject in the requested pose. "
+                            f"{pose_override_f3}"
+                            f"Remove any plain studio background from {ref_tag} and preserve the {attrs} from {ref_tag} "
+                            f"(never turning a non-human object/animal into a human). "
                             f"{relight_clause} Keep the surrounding background of {primary_tag} unchanged."
                         )
                     else:

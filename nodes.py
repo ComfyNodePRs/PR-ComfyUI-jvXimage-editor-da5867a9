@@ -835,6 +835,7 @@ class jvX_Image_Editor:
         step1_bbox_fname = ""
 
         out_w, out_h = target_w, target_h
+        harm_base_pil = composite_pil
 
         if use_two_stage_t2i:
             # -------------------------------------------------------------
@@ -1056,8 +1057,10 @@ class jvX_Image_Editor:
                             g_prompt_en
                             if (primary_tag.lower() in g_prompt_en.lower())
                             else (
-                                f"Edit {primary_tag} while keeping the original background layout, structures, and camera perspective of {primary_tag} intact: "
-                                f"{g_base_clean}."
+                                f"Edit {primary_tag}: {g_base_clean}. "
+                                f"Preserve {primary_tag}'s overall composition and camera perspective, while transforming the entire environment—"
+                                f"including foreground ground, structures, foliage, and left/right edges—across the full frame "
+                                f"and replacing the original daylight and shadows under one unified ambient light."
                             )
                         )
                     elif caps.supports_image_tags and (primary_tag not in g_prompt):
@@ -1097,9 +1100,10 @@ class jvX_Image_Editor:
                     base_pil = composite_pil.resize((target_w, target_h), Image.Resampling.LANCZOS).convert("RGB")
                     out_w, out_h = target_w, target_h
 
+                harm_base_pil = base_pil
                 working_rgb = np.asarray(base_pil.convert("RGB"), dtype=np.uint8).copy()
                 prev_core_mask = None
-                draw_boxes_in_crop = (guide_mode == "annotated")
+                draw_boxes_in_crop = (raw_guide_mode == "annotated")
                 stage_offset = 1 if has_global_pass else 0
 
                 for c_idx, cl in enumerate(clusters):
@@ -1390,7 +1394,7 @@ class jvX_Image_Editor:
         ):
             after_pil, harm_log = run_bbox_harmonize_pass(
                 after_pil=after_pil,
-                orig_composite_pil=composite_pil,
+                orig_composite_pil=harm_base_pil,
                 backend=backend,
                 bboxes=bboxes,
                 harmonize_mode=harmonize_mode,

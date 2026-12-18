@@ -10,6 +10,7 @@ from .layout import (
     _estimate_crop_ecc_matrix,
     _fill_binary_holes_u8,
     describe_crop_ambient_lighting,
+    is_airborne_prompt,
 )
 from .utils import (
     contains_non_ascii,
@@ -144,7 +145,11 @@ def _build_placed_subject_and_apron_masks(
         act_y1, act_y2 = int(ys_p.min()), int(ys_p.max()) + 1
         act_w = max(8, act_x2 - act_x1)
         act_h = max(8, act_y2 - act_y1)
-        comp_records.append((full_comp_u8, act_x1, act_y1, act_x2, act_y2))
+        is_air_bb = is_airborne_prompt(str(bb.get("prompt") or ""))
+        comp_records.append((full_comp_u8, act_x1, act_y1, act_x2, act_y2, is_air_bb))
+
+        if is_air_bb:
+            continue
 
         # Build elliptical ground-shadow & surface-reflection apron anchored around the actual base `act_y2`
         rx_a = max(16.0, act_w * 0.92)
@@ -204,7 +209,7 @@ def _apply_analytical_optical_harmonize(
     # 1) Per-object local black-point & ambient color-temperature harmonization
     k_r1 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
     k_r2 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (45, 45))
-    for (comp_u8, x1, y1, x2, y2) in comp_records:
+    for (comp_u8, x1, y1, x2, y2, _is_air) in comp_records:
         cm_bool = (comp_u8 > 0)
         if int(cm_bool.sum()) < 48:
             continue
@@ -217,7 +222,7 @@ def _apply_analytical_optical_harmonize(
         if int(ring.sum()) < 48:
             continue
 
-        bg_px = orig_rgb[ry1:ry2, rx1:rx2][ring]
+        bg_px = after_rgb[ry1:ry2, rx1:rx2][ring]
         fg_px = work[ry1:ry2, rx1:rx2][c_sub > 0]
         bg_lum = bg_px[:, 0] * 0.2126 + bg_px[:, 1] * 0.7152 + bg_px[:, 2] * 0.0722
         fg_lum = fg_px[:, 0] * 0.2126 + fg_px[:, 1] * 0.7152 + fg_px[:, 2] * 0.0722
@@ -248,10 +253,10 @@ def _apply_analytical_optical_harmonize(
         sig_bg = max(6.0, min(22.0, float(min(h, w)) * 0.016))
         bg_only_w = (1.0 - (subj_mask > 0.35).astype(np.float32))
         den = cv2.GaussianBlur(bg_only_w, (0, 0), sig_bg, borderType=cv2.BORDER_REPLICATE)[:, :, None] + 1e-4
-        bg_bleed = np.zeros_like(orig_rgb)
+        bg_bleed = np.zeros_like(after_rgb)
         for ch_i in range(3):
             bg_bleed[:, :, ch_i] = cv2.GaussianBlur(
-                orig_rgb[:, :, ch_i] * bg_only_w, (0, 0), sig_bg, borderType=cv2.BORDER_REPLICATE
+                after_rgb[:, :, ch_i] * bg_only_w, (0, 0), sig_bg, borderType=cv2.BORDER_REPLICATE
             ) / den[:, :, 0]
         bg_lum_wrap = (bg_bleed[:, :, 0] * 0.2126 + bg_bleed[:, :, 1] * 0.7152 + bg_bleed[:, :, 2] * 0.0722) / 255.0
         # Stronger optical light-wrap against bright sky / sunlit background, gentle against dark backgrounds
@@ -261,7 +266,9 @@ def _apply_analytical_optical_harmonize(
 
     # 3) Subtle Grounded Contact Ambient Occlusion (AO) directly under ground-touching subject bases
     if ao_str > 0.01:
-        for (comp_u8, x1, y1, x2, y2) in comp_records:
+        for (comp_u8, x1, y1, x2, y2, is_air_bb) in comp_records:
+            if is_air_bb:
+                continue
             ch_box = max(8, y2 - y1)
             cw_box = max(8, x2 - x1)
             if y2 >= h - 2:
@@ -269,7 +276,7 @@ def _apply_analytical_optical_harmonize(
             # Check surface immediately below `y2` (skip if open blue/bright sky!)
             probe_y1 = min(h - 1, y2 + 1)
             probe_y2 = min(h, y2 + max(4, min(18, ch_box // 10)))
-            probe_px = orig_rgb[probe_y1:probe_y2, max(0, x1) : min(w, x2)]
+            probe_px = after_rgb[probe_y1:probe_y2, max(0, x1) : min(w, x2)]
             if probe_px.size == 0:
                 continue
             pr_m = np.median(probe_px.reshape(-1, 3), axis=0)
@@ -398,6 +405,25 @@ def run_bbox_harmonize_pass(
     after_rgb = np.asarray(after_pil.convert("RGB"), dtype=np.float32)
     orig_rgb = np.asarray(orig_resized, dtype=np.float32)
 
+    # Safety guard: verify `orig_rgb` actually matches the unedited background outside the BBoxes.
+    # (If a single-pass Global+BBox edit transformed the entire scene at once, subjects are already
+    # generated under unified lighting and `orig_rgb` cannot be used for foreground diffing.)
+    outside_bg_mask = np.ones((out_h, out_w), dtype=bool)
+    for bb in qualifying:
+        bx1 = max(0, min(out_w, int(round(float(bb.get("x", 0.0)) * out_w)) - 12))
+        by1 = max(0, min(out_h, int(round(float(bb.get("y", 0.0)) * out_h)) - 12))
+        bx2 = max(bx1, min(out_w, int(round((float(bb.get("x", 0.0)) + float(bb.get("w", 0.0))) * out_w)) + 12))
+        by2 = max(by1, min(out_h, int(round((float(bb.get("y", 0.0)) + float(bb.get("h", 0.0))) * out_h)) + 12))
+        outside_bg_mask[by1:by2, bx1:bx2] = False
+    if int(outside_bg_mask.sum()) >= 256:
+        out_bg_med = float(np.median(np.mean(np.abs(after_rgb[outside_bg_mask] - orig_rgb[outside_bg_mask]), axis=1)))
+        if out_bg_med > 16.0:
+            print(
+                f"[ComfyUI-jvXimage-editor] Final Harmonize skipped: global scene already unified "
+                f"(outside-BBox diff={out_bg_med:.1f})."
+            )
+            return after_pil, ""
+
     subj_mask, rim_mask, apron_mask, comp_records = _build_placed_subject_and_apron_masks(
         after_rgb=after_rgb,
         orig_rgb=orig_rgb,
@@ -444,7 +470,7 @@ def run_bbox_harmonize_pass(
     )
     step_ratio = 0.65 if mode == "strong" else 0.50
     h_steps = max(3, min(10, int(round(float(steps) * step_ratio))))
-    amb_cue = describe_crop_ambient_lighting(np.clip(orig_rgb, 0.0, 255.0).astype(np.uint8))
+    amb_cue = describe_crop_ambient_lighting(np.clip(after_rgb, 0.0, 255.0).astype(np.uint8))
     g_clean = str(global_prompt_text or "").strip()
     if g_clean and contains_non_ascii(g_clean):
         g_clean = translate_to_english(g_clean)
